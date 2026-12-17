@@ -28,6 +28,10 @@ watch_downloads.py v1.0 (07.09.2026) - карантин-лаборатория �
 возвращает его из карантина, без папок и перетаскиваний. Если окно закрыто, то же самое делает
 разрешить.bat (двойной щелчок покажет карантин списком).
 
+Раз в час (первый раз через минуту после старта) сторож проверяет настройки и инструкции ИИ-агентов
+во всех проектах модулем agent_config_guard.py (повод: червь AI Hulud, декабрь 2026). Окно выходит
+только на новые находки, что уже показано, запоминается в agent_config_state.json.
+
 Что НЕ делает: не открывает файлы, не лечит, не подменяет антивирус. Это второй глаз.
 """
 
@@ -66,8 +70,16 @@ try:
 except ImportError:
     print("Рядом с watch_downloads.py должен лежать file_triage.py")
     sys.exit(2)
+try:
+    import agent_config_guard  # сторож настроек ИИ-агентов (червь AI Hulud), необязателен
+except ImportError:
+    agent_config_guard = None
 
-PARTIAL = (".crdownload", ".part", ".partial", ".tmp", ".download", ".opdownload", ".!ut")
+AGENT_SCAN_EVERY = 3600          # раз в час проверять настройки и инструкции агентов во всех проектах
+AGENT_FIRST_DELAY = 60           # первая проверка через минуту после старта, чтобы не тормозить вход в Windows
+AGENT_STATE = os.path.join(HERE, "agent_config_state.json")  # что уже показано, чтобы окна не повторялись
+
+PARTIAL =(".crdownload", ".part", ".partial", ".tmp", ".download", ".opdownload", ".!ut")
 SKIP_DIRS = ("_КАРАНТИН",)
 # подпапки главной папки, за которыми следим дополнительно (если существуют).
 # Telegram Desktop сохраняет вложения в Downloads\Telegram Desktop, корень Downloads их не видит.
@@ -494,6 +506,39 @@ def handle(root, path, opts):
               on_no=None if in_quarantine else (lambda: deny_now(root, path, res["sha256"], shown)))
 
 
+_agent_scan_lock = threading.Lock()
+
+
+def agent_config_check(root, first=False):
+    """Проверка настроек и инструкций ИИ-агентов во всех проектах (agent_config_guard).
+    Окно выходит только на находки, которых не было при прошлой проверке. Идёт в отдельном
+    потоке; если прошлая проверка ещё не закончилась, новая не начинается."""
+    if not _agent_scan_lock.acquire(blocking=False):
+        return
+    try:
+        findings = agent_config_guard.scan()
+        fresh = [f for f in agent_config_guard.only_new(findings, AGENT_STATE) if f["severity"] != "ІНФО"]
+        total = len([f for f in findings if f["severity"] != "ІНФО"])
+        if first or fresh:
+            log(root, "проверка настроек ИИ-агентов: находок %d, новых %d" % (total, len(fresh)))
+        for f in fresh:
+            log(root, "НАСТРОЙКИ АГЕНТА | %s | %s | %s" % (f["severity"], f["path"], f["reason"]))
+        if fresh:
+            worst = fresh[0]["severity"]  # scan() отдаёт находки от худшей к лучшей
+            popup("Настройки ИИ-агентов: %s" % worst,
+                  "Найдены файлы, которые ИИ-агент (Claude Code, Cursor, Gemini, VS Code) выполнит сам "
+                  "при открытии папки:\n\n%s\n\n"
+                  "Не открывайте эти папки в Claude Code и VS Code, пока не разберётесь. "
+                  "Токены GitHub НЕ отзывайте до проверки компьютера: загрузчик червя AI Hulud "
+                  "стирает домашнюю папку при отзыве токена. Отдайте этот текст Клоду на разбор "
+                  "(полный отчёт: python agent_config_guard.py в папке triage)."
+                  % agent_config_guard.report_text(fresh))
+    except Exception as e:
+        log(root, "проверка настроек ИИ-агентов: ошибка %r" % e)
+    finally:
+        _agent_scan_lock.release()
+
+
 def main(argv):
     opts = {"quarantine": "--quarantine" in argv, "defender": "--defender" in argv,
             "all": "--all" in argv, "telegram": "--telegram" in argv}
@@ -521,8 +566,14 @@ def main(argv):
     qdirs = [os.path.join(f, SKIP_DIRS[0]) for f in folders]
     seen_q = {d: (set(os.listdir(d)) if os.path.isdir(d) else set()) for d in qdirs}
     pending = {}
+    next_agent_scan = time.time() + AGENT_FIRST_DELAY if agent_config_guard else None
+    first_agent_scan = True
     while True:
         try:
+            if next_agent_scan and time.time() >= next_agent_scan:
+                next_agent_scan = time.time() + AGENT_SCAN_EVERY
+                threading.Thread(target=agent_config_check, args=(root, first_agent_scan), daemon=True).start()
+                first_agent_scan = False
             for folder in folders:
                 try:
                     now = set(os.listdir(folder))
